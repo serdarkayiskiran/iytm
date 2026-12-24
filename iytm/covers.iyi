@@ -115,8 +115,24 @@ pub def cache_dir : String
   if p = Program.env("IYTM_DATA")
     return "#{File.dirname(p)}/covers"
   end
-  base = Program.env("LOCALAPPDATA") || Program.env("HOME") || "."
-  "#{base}/iytm/covers"
+  {% if flag?(:darwin) %}
+    "#{Program.env("HOME") || "."}/Library/Caches/iytm/covers"
+  {% else %}
+    base = Program.env("LOCALAPPDATA") || Program.env("HOME") || "."
+    "#{base}/iytm/covers"
+  {% end %}
+end
+
+# The file *thumb*'s cover is kept in, "" while it is not on the disk: for
+# macOS' media panel, which is given a picture and not an address.
+pub def cover_file(thumb : String) : String
+  url = cover_url(thumb)
+  return "" if url.empty?
+  [url, small_url(url)].each do |u|
+    path = "#{cache_dir}/#{file_name(u)}"
+    return path if File.exists?(path)
+  end
+  ""
 end
 
 # The cover's file name: an FNV-1a hash of its address.

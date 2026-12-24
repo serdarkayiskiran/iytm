@@ -10,7 +10,13 @@ module iytm/one_copy
 
 import std/time::{Time}
 import github.com/tuntii/kilim
+{% if flag?(:win32) %}
 import iytm/identity::{wide}
+{% else %}
+import std/file::{File, FileIO, IOError}
+import iytm/disk::{make_dir}
+import github.com/tuntii/kilim/kilim/cocoa::{cls, send, send_i64, sel, msg, nsstring, from_nsstring}
+{% end %}
 
 {% if flag?(:win32) %}
 @[Link("kernel32")]
@@ -28,6 +34,13 @@ lib ::LibIytmCopies
   fun ShowWindowAsync(hwnd : Void*, cmd : Int32) : Int32
   fun SetForegroundWindow(hwnd : Void*) : Int32
 end
+{% else %}
+# The lock file, open for as long as iytm runs: closed, it is unlocked.
+class Held
+  property file : FileIO? = nil
+end
+
+HELD = Held.new
 {% end %}
 
 # kilim's name for its windows, whatever the app.
@@ -63,6 +76,15 @@ pub def only?(path : String) : Bool
       return true if mutex.address == 0 || Time.monotonic >= give_up
       wait = POLL_MS
     end
+  {% else %}
+    make_dir(File.dirname(path))
+    file = File.open?("#{path}.lock", "w")
+    # A folder that takes no file takes no library either, which the window says.
+    return true if file.is_a?(IOError)
+    HELD.file = file
+    return true if file.try_flock_exclusive
+    bring_other
+    return false
   {% end %}
   true
 end
@@ -103,5 +125,25 @@ def bring(hwnd : Void*) : Nil
   LibIytmCopies.ShowWindowAsync(hwnd, SW_RESTORE) if LibIytmCopies.IsIconic(hwnd) != 0
   LibIytmCopies.SetForegroundWindow(hwnd)
   nil
+end
+{% else %}
+# The other copy to the front, found by the bundle's id; one not started from
+# a bundle has none, and stays where it is.
+def bring_other : Nil
+  id = send(send(cls("NSBundle"), "mainBundle"), "bundleIdentifier")
+  return if id.address == 0
+  me = pid_of(send(cls("NSProcessInfo"), "processInfo"))
+  found = send(cls("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", id)
+  send_i64(found, "count").to_i32.times do |i|
+    app = msg(Proc(Void*, Void*, UInt64, Void*)).call(found, sel("objectAtIndex:"), i.to_u64)
+    next if pid_of(app) == me
+    # NSApplicationActivateAllWindows
+    msg(Proc(Void*, Void*, UInt64, Bool)).call(app, sel("activateWithOptions:"), 1_u64)
+  end
+  nil
+end
+
+def pid_of(of : Void*) : Int32
+  msg(Proc(Void*, Void*, Int32)).call(of, sel("processIdentifier"))
 end
 {% end %}

@@ -23,6 +23,7 @@ import iytm/covers
 import iytm/window_app::{console?}
 import iytm/identity::{APP_ID}
 import iytm/smtc::{SMTC_MSG}
+import iytm/media_keys::{MediaKey}
 import iytm/island::{IslandWindow, ISLAND_OFF, ISLAND_AWAY, ISLAND_ALWAYS, OPEN_W, CLOSED_W, wanted?}
 import iytm/media_keys::{decode, post, press, WM_HOTKEY, WM_APPCOMMAND, VK_MEDIA_PLAY_PAUSE}
 import iytm/main_window::*
@@ -125,67 +126,85 @@ pub def selftest(win : Kilim::Window::Window, app : App, player : Player, bmp : 
   return fail(win, "the engine did not start playing: #{state(app, player)}") unless playing
   puts "playing: #{app.now_title.text}"
 
-  # Media keys, sent as Windows would: through the window's message queue.
-  # 14 is APPCOMMAND_MEDIA_PLAY_PAUSE, in the high word.
-  post(win, WM_APPCOMMAND, 0_u64, 14_i64 << 16)
-  return fail(win, "play/pause key did not pause") unless wait(win, 50) { app.tick; app.last_status.paused }
-  post(win, WM_HOTKEY, 1_u64, 0_i64)
-  return fail(win, "play/pause hotkey did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
-  if media_keys == 4
-    # A real key press, which only iytm gets while it holds the key. Windows
-    # drops pressed keys while the screen is locked; that is not iytm's fault.
-    seen = app.media_seen
-    press(VK_MEDIA_PLAY_PAUSE)
-    if wait(win, 50) { app.tick; app.last_status.paused }
+  {% if flag?(:win32) %}
+    # Media keys, sent as Windows would: through the window's message queue.
+    # 14 is APPCOMMAND_MEDIA_PLAY_PAUSE, in the high word.
+    post(win, WM_APPCOMMAND, 0_u64, 14_i64 << 16)
+    return fail(win, "play/pause key did not pause") unless wait(win, 50) { app.tick; app.last_status.paused }
+    post(win, WM_HOTKEY, 1_u64, 0_i64)
+    return fail(win, "play/pause hotkey did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+    if media_keys == 4
+      # A real key press, which only iytm gets while it holds the key. Windows
+      # drops pressed keys while the screen is locked; that is not iytm's fault.
+      seen = app.media_seen
       press(VK_MEDIA_PLAY_PAUSE)
-      return fail(win, "the play/pause key did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
-    elsif app.media_seen == seen
-      puts "media keys: Windows did not deliver the key press (locked screen?), skipped"
-    else
-      return fail(win, "the play/pause key came but did not pause")
+      if wait(win, 50) { app.tick; app.last_status.paused }
+        press(VK_MEDIA_PLAY_PAUSE)
+        return fail(win, "the play/pause key did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+      elsif app.media_seen == seen
+        puts "media keys: Windows did not deliver the key press (locked screen?), skipped"
+      else
+        return fail(win, "the play/pause key came but did not pause")
+      end
     end
-  end
-  puts "media keys: ok (#{media_keys} of 4 taken system-wide)"
+    puts "media keys: ok (#{media_keys} of 4 taken system-wide)"
 
-  # Windows' media panel shows the song as the volume flyout reads it. Its
-  # play/pause, pressed from another program, pauses; its play button, as
-  # Windows posts it, resumes.
-  return fail(win, "Windows gave no media panel") if app.panel.nil?
-  probe = "dev/smtc_probe.ps1"
-  if File.exists?(probe)
-    song = app.queue[0]
-    text = panel_probe(win, app, bmp, probe, song.title, true)
-    mine = text.split("\n").find { |l| l.starts_with?("session\t") && l.split("\t")[2]? == song.title }
-    return fail(win, "the media panel does not show #{song.title}: #{text}") if mine.nil?
-    f = mine.strip.split("\t")
-    return fail(win, "the media panel shows #{mine}") unless f.size == 7 && f[1] == APP_ID && f[3] == song.artist && f[4] == song.album && f[6] == "True"
-    return fail(win, "the media panel's play/pause did not pause: #{text}") unless text.includes?("toggled\tTrue") && wait(win, 50) { app.tick; app.last_status.paused }
-    post(win, SMTC_MSG, 0_u64, 0_i64)
-    return fail(win, "the media panel's play button did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
-    # Its bar: the song's length, and the place it was at.
-    bar = text.split("\n").find { |l| l.starts_with?("timeline\t") && l.split("\t")[1]? == song.title }
-    parts = (bar || "").strip.split("\t")
-    length = parts.size == 4 ? parts[2].to_f? || 0.0 : 0.0
-    at = parts.size == 4 ? parts[3].to_f? || -1.0 : -1.0
-    real = app.last_status.duration || 0.0
-    return fail(win, "the media panel's bar is #{bar}, the song #{real} s") unless (length - real).abs < 2.0 && at > 0.0 && at < length
-    # Dragged to 60 s from outside, the song goes there.
-    moved = panel_probe(win, app, bmp, probe, song.title, false, 60.0)
-    return fail(win, "the media panel's seek was refused: #{moved}") unless moved.includes?("seeked\tTrue")
+    # Windows' media panel shows the song as the volume flyout reads it. Its
+    # play/pause, pressed from another program, pauses; its play button, as
+    # Windows posts it, resumes.
+    return fail(win, "Windows gave no media panel") if app.panel.nil?
+    probe = "dev/smtc_probe.ps1"
+    if File.exists?(probe)
+      song = app.queue[0]
+      text = panel_probe(win, app, bmp, probe, song.title, true)
+      mine = text.split("\n").find { |l| l.starts_with?("session\t") && l.split("\t")[2]? == song.title }
+      return fail(win, "the media panel does not show #{song.title}: #{text}") if mine.nil?
+      f = mine.strip.split("\t")
+      return fail(win, "the media panel shows #{mine}") unless f.size == 7 && f[1] == APP_ID && f[3] == song.artist && f[4] == song.album && f[6] == "True"
+      return fail(win, "the media panel's play/pause did not pause: #{text}") unless text.includes?("toggled\tTrue") && wait(win, 50) { app.tick; app.last_status.paused }
+      post(win, SMTC_MSG, 0_u64, 0_i64)
+      return fail(win, "the media panel's play button did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+      # Its bar: the song's length, and the place it was at.
+      bar = text.split("\n").find { |l| l.starts_with?("timeline\t") && l.split("\t")[1]? == song.title }
+      parts = (bar || "").strip.split("\t")
+      length = parts.size == 4 ? parts[2].to_f? || 0.0 : 0.0
+      at = parts.size == 4 ? parts[3].to_f? || -1.0 : -1.0
+      real = app.last_status.duration || 0.0
+      return fail(win, "the media panel's bar is #{bar}, the song #{real} s") unless (length - real).abs < 2.0 && at > 0.0 && at < length
+      # Dragged to 60 s from outside, the song goes there.
+      moved = panel_probe(win, app, bmp, probe, song.title, false, 60.0)
+      return fail(win, "the media panel's seek was refused: #{moved}") unless moved.includes?("seeked\tTrue")
+      there = wait(win, 100) { app.tick; ((app.last_status.position || 0.0) - 61.0).abs < 3.0 }
+      return fail(win, "the media panel's seek did not move the song: #{app.last_status.position}") unless there
+      puts "media panel: bar #{length} s at #{at} s; dragged to 60 s, the song is at #{app.last_status.position}"
+      # The handler runs iyi code; on another thread than the window's, which
+      # iyi does not know, it could not.
+      if (pn = app.panel) && pn.button_thread != pn.ui_thread
+        return fail(win, "the media panel's button came on thread #{pn.button_thread}, not the window's #{pn.ui_thread}")
+      end
+      puts "media panel: #{f[2]} by #{f[3]} (#{f[5]}, with a cover); its play/pause ok, on the window's thread"
+      failed = check_normalize(win, app)
+      return failed unless failed == 0
+    else
+      puts "media panel: open; #{probe} not here, not checked from outside"
+    end
+  {% else %}
+    # Now Playing's buttons, which the media keys come as too, by the way
+    # the system's go.
+    key = Iytm::Smtc::ACTS.key
+    seek = Iytm::Smtc::ACTS.seek
+    return fail(win, "macOS gave no media panel") if app.panel.nil? || key.nil? || seek.nil?
+    key.call(MediaKey::PlayPause)
+    return fail(win, "the play/pause key did not pause") unless wait(win, 50) { app.tick; app.last_status.paused }
+    key.call(MediaKey::Play)
+    return fail(win, "the play key did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+    seek.call(60_000)
     there = wait(win, 100) { app.tick; ((app.last_status.position || 0.0) - 61.0).abs < 3.0 }
     return fail(win, "the media panel's seek did not move the song: #{app.last_status.position}") unless there
-    puts "media panel: bar #{length} s at #{at} s; dragged to 60 s, the song is at #{app.last_status.position}"
-    # The handler runs iyi code; on another thread than the window's, which
-    # iyi does not know, it could not.
-    if (pn = app.panel) && pn.button_thread != pn.ui_thread
-      return fail(win, "the media panel's button came on thread #{pn.button_thread}, not the window's #{pn.ui_thread}")
-    end
-    puts "media panel: #{f[2]} by #{f[3]} (#{f[5]}, with a cover); its play/pause ok, on the window's thread"
+    puts "media panel: its keys pause and play; dragged to 60 s, the song is at #{app.last_status.position}"
     failed = check_normalize(win, app)
     return failed unless failed == 0
-  else
-    puts "media panel: open; #{probe} not here, not checked from outside"
-  end
+  {% end %}
 
   app.like_current
   return fail(win, "like did not stick") unless app.lib.liked?(app.results[0].id)
@@ -291,7 +310,7 @@ pub def selftest(win : Kilim::Window::Window, app : App, player : Player, bmp : 
   wait(win, 4) { app.tick; false }
   win.screenshot(bmp.sub(".bmp", ".radio.bmp"))
   # The panel follows the song.
-  if (now = app.current_track) && File.exists?("dev/smtc_probe.ps1")
+  if {{ flag?(:win32) }} && (now = app.current_track) && File.exists?("dev/smtc_probe.ps1")
     text = panel_probe(win, app, bmp, "dev/smtc_probe.ps1", now.title, false)
     return fail(win, "the media panel did not follow to #{now.title}: #{text}") unless text.split("\n").any? { |l| l.split("\t")[2]? == now.title }
     puts "media panel: now #{now.title}"
@@ -718,7 +737,7 @@ end
 
 # A part of the screen as shown, by *script* (dev/screen_shot.ps1), into *dest*.
 def screen_part(win : Kilim::Window::Window, app : App, script : String, dest : String, x : Int32, y : Int32, w : Int32, h : Int32) : Nil
-  return unless File.exists?(script)
+  return unless {{ flag?(:win32) }} && File.exists?(script)
   child = Process.spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
     "-X", x.to_s, "-Y", y.to_s, "-W", w.to_s, "-H", h.to_s, "-Out", dest])
   wait(win, 200) { app.tick; !child.is_a?(ChildProcess) || child.ended? }

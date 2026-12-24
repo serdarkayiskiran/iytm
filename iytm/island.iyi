@@ -76,6 +76,14 @@ end
 lib ::LibIytmNotify
   fun SHQueryUserNotificationState(state : Int32*) : Int32
 end
+{% else %}
+import github.com/tuntii/kilim/kilim/cocoa::{cls, sel, msg, send, send_bool, get_rect, null}
+
+lib ::LibIytmShape
+  fun object_getClass(obj : Void*) : Void*
+  fun object_setClass(obj : Void*, cls : Void*) : Void*
+  fun class_getInstanceSize(cls : Void*) : UInt64
+end
 {% end %}
 
 # When it shows: never, while iytm's window is not in front, or whenever a
@@ -93,9 +101,16 @@ pub OPEN_H = 164_f32
 TOP = 10_f32
 # Room in the window around the island for its shadow: at the sides, above
 # and below.
+{% if flag?(:win32) %}
 SIDE = 18_f32
 ABOVE = 4_f32
 BELOW = 24_f32
+{% else %}
+# macOS draws a window's shadow itself, round the shape it has.
+SIDE = 0_f32
+ABOVE = 0_f32
+BELOW = 0_f32
+{% end %}
 # The open island's corners: the closed one is all curve.
 CORNER = 26_f32
 # Milliseconds the pointer rests on it before it opens, and stays away
@@ -114,6 +129,13 @@ WS_EX_TOPMOST = 0x0000_0008_i64
 WS_EX_TOOLWINDOW = 0x0000_0080_i64
 WS_EX_APPWINDOW = 0x0004_0000_i64
 WS_EX_NOACTIVATE = 0x0800_0000_i64
+# NSWindowStyleMaskNonactivatingPanel: a click does not bring iytm to the front.
+NONACTIVATING = 128_u64
+# NSStatusWindowLevel, above other windows.
+STATUS_LEVEL = 25_i64
+# On every desktop, still while they slide, and not in Cmd+`: canJoinAllSpaces,
+# stationary, ignoresCycle. A full-screen app has a space it does not join.
+EVERYWHERE = 81_u64
 SWP_NOSIZE = 0x0001_u32
 SWP_NOMOVE = 0x0002_u32
 SWP_NOACTIVATE = 0x0010_u32
@@ -447,18 +469,49 @@ pub class IslandWindow
   # A frameless popup above other windows, with no taskbar button, that a
   # click does not bring to the front; it stays layered (see-through).
   def restyle : Nil
-    h = @win.handle
-    LibIytmIsland.SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP)
-    ex = LibIytmIsland.GetWindowLongPtrW(h, GWL_EXSTYLE)
-    ex = (ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
-    LibIytmIsland.SetWindowLongPtrW(h, GWL_EXSTYLE, ex)
-    LibIytmIsland.SetWindowPos(h, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
-    nil
+    {% if flag?(:win32) %}
+      h = @win.handle
+      LibIytmIsland.SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP)
+      ex = LibIytmIsland.GetWindowLongPtrW(h, GWL_EXSTYLE)
+      ex = (ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
+      LibIytmIsland.SetWindowLongPtrW(h, GWL_EXSTYLE, ex)
+      LibIytmIsland.SetWindowPos(h, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+      nil
+    {% else %}
+      h = @win.handle
+      # The title bar goes first: it watches the window, and what is watched
+      # has a class of its own until then.
+      msg(Proc(Void*, Void*, UInt64, Nil)).call(h, sel("setStyleMask:"), 0_u64)
+      # kilim makes an NSWindow; only a panel stays out of the way of the app
+      # in front. It is the same object with other habits. Left a window, a
+      # click on the island brings iytm to the front.
+      plain = cls("NSWindow")
+      panel = cls("NSPanel")
+      if LibIytmShape.object_getClass(h) == plain && LibIytmShape.class_getInstanceSize(panel) == LibIytmShape.class_getInstanceSize(plain)
+        LibIytmShape.object_setClass(h, panel)
+        msg(Proc(Void*, Void*, UInt64, Nil)).call(h, sel("setStyleMask:"), NONACTIVATING)
+        send_bool(h, "setBecomesKeyOnlyIfNeeded:", true)
+        send_bool(h, "setHidesOnDeactivate:", false)
+      end
+      msg(Proc(Void*, Void*, Int64, Nil)).call(h, sel("setLevel:"), STATUS_LEVEL)
+      msg(Proc(Void*, Void*, UInt64, Nil)).call(h, sel("setCollectionBehavior:"), EVERYWHERE)
+      # kilim draws no see-through window here: its layer cuts the corners, and
+      # what is left of the window is clear.
+      send_bool(h, "setOpaque:", false)
+      send(h, "setBackgroundColor:", send(cls("NSColor"), "clearColor"))
+      send_bool(h, "setHasShadow:", true)
+      view = send(h, "contentView")
+      send_bool(view, "setWantsLayer:", true)
+      send_bool(send(view, "layer"), "setMasksToBounds:", true)
+      nil
+    {% end %}
   end
 
+  {% if flag?(:win32) %}
   def topmost : Void*
     Pointer(Void).new(0xFFFF_FFFF_FFFF_FFFF_u64)
   end
+  {% end %}
 
   pub def art=(c : Covers) : Nil
     @view.art = c
@@ -494,21 +547,39 @@ pub class IslandWindow
 
   # Something it shows changed, as a cover that came in.
   pub def repaint : Nil
-    LibWin.InvalidateRect(@win.handle, Pointer(LibWin::RectI).new(0_u64), 0) if @shown
-    nil
+    {% if flag?(:win32) %}
+      LibWin.InvalidateRect(@win.handle, Pointer(LibWin::RectI).new(0_u64), 0) if @shown
+      nil
+    {% else %}
+      return unless @shown
+      @win.ui.repaint_all
+      @win.step
+      nil
+    {% end %}
   end
 
   # Whether iytm's own window is the one in front, not minimized.
   def main_front? : Bool
-    h = @main.handle
-    LibIytmIsland.GetForegroundWindow.address == h.address && LibIytmIsland.IsIconic(h) == 0
+    {% if flag?(:win32) %}
+      h = @main.handle
+      LibIytmIsland.GetForegroundWindow.address == h.address && LibIytmIsland.IsIconic(h) == 0
+    {% else %}
+      h = @main.handle
+      msg(Proc(Void*, Void*, Bool)).call(send(cls("NSApplication"), "sharedApplication"), sel("isActive")) &&
+        !msg(Proc(Void*, Void*, Bool)).call(h, sel("isMiniaturized")) && @main.visible?
+    {% end %}
   end
 
   # Whether a full-screen app (a game, a video) or a presentation is in front.
   pub def full_screen? : Bool
-    state = 0
-    return false unless LibIytmNotify.SHQueryUserNotificationState(pointerof(state)) == 0
-    state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+    {% if flag?(:win32) %}
+      state = 0
+      return false unless LibIytmNotify.SHQueryUserNotificationState(pointerof(state)) == 0
+      state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+    {% else %}
+      # The window server keeps the island off a full-screen app's space.
+      false
+    {% end %}
   end
 
   # On its timers: shows or hides it, follows the pointer, moves it open or
@@ -584,11 +655,17 @@ pub class IslandWindow
   end
 
   def pointer_inside? : Bool
-    # The island itself, not the shadow's room around it.
-    pt = LibIytmIsland::Point.new
-    return false if LibIytmIsland.GetCursorPos(pointerof(pt)) == 0
-    x, y, w, h = @placed
-    pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
+    {% if flag?(:win32) %}
+      # The island itself, not the shadow's room around it.
+      pt = LibIytmIsland::Point.new
+      return false if LibIytmIsland.GetCursorPos(pointerof(pt)) == 0
+      x, y, w, h = @placed
+      pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
+    {% else %}
+      pt = msg(Proc(Void*, Void*, LibMac::CGPoint)).call(cls("NSEvent"), sel("mouseLocation"))
+      f = get_rect(@win.handle, "frame")
+      pt.x >= f.origin.x && pt.x < f.origin.x + f.size.w && pt.y >= f.origin.y && pt.y < f.origin.y + f.size.h
+    {% end %}
   end
 
   def show : Nil
@@ -598,15 +675,24 @@ pub class IslandWindow
     @inside_last = nil
     @placed = {0, 0, 0, 0}
     place
-    LibIytmIsland.ShowWindow(@win.handle, SW_SHOWNOACTIVATE)
-    LibIytmIsland.SetWindowPos(@win.handle, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    {% if flag?(:win32) %}
+      LibIytmIsland.ShowWindow(@win.handle, SW_SHOWNOACTIVATE)
+      LibIytmIsland.SetWindowPos(@win.handle, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    {% else %}
+      repaint
+      send(@win.handle, "orderFrontRegardless")
+    {% end %}
     nil
   end
 
   def hide : Nil
     @shown = false
     @peek_until = nil
-    LibIytmIsland.ShowWindow(@win.handle, SW_HIDE)
+    {% if flag?(:win32) %}
+      LibIytmIsland.ShowWindow(@win.handle, SW_HIDE)
+    {% else %}
+      @win.hide
+    {% end %}
     nil
   end
 
@@ -622,34 +708,62 @@ pub class IslandWindow
     e = @opening ? spring(@open_p) : ease(@open_p)
     w = mix(CLOSED_W, OPEN_W, e)
     h = mix(CLOSED_H, OPEN_H, e)
-    dpi = LibIytmIsland.GetDpiForWindow(@main.handle).to_i32
-    dpi = 96 if dpi <= 0
-    d = dpi / 96_f32
-    info = LibIytmIsland::MonInfo.new
-    info.cb = sizeof(LibIytmIsland::MonInfo).to_u32
-    mon = LibIytmIsland.MonitorFromWindow(@main.handle, MONITOR_DEFAULTTONEAREST)
-    return if LibIytmIsland.GetMonitorInfoW(mon, pointerof(info)) == 0
-    work = info.work
-    pw = (w * d).round.to_i
-    ph = (h * d).round.to_i
-    x = work.left + (work.right - work.left - pw) // 2
-    y = work.top + (TOP * d).round.to_i
-    want = {x, y, pw, ph}
-    return if want == @placed
-    @placed = want
-    sx = (SIDE * d).round.to_i
-    above = (ABOVE * d).round.to_i
-    below = (BELOW * d).round.to_i
-    LibIytmIsland.SetWindowPos(@win.handle, topmost, x - sx, y - above, pw + 2 * sx, ph + above + below, SWP_NOACTIVATE)
+    {% if flag?(:win32) %}
+      dpi = LibIytmIsland.GetDpiForWindow(@main.handle).to_i32
+      dpi = 96 if dpi <= 0
+      d = dpi / 96_f32
+      info = LibIytmIsland::MonInfo.new
+      info.cb = sizeof(LibIytmIsland::MonInfo).to_u32
+      mon = LibIytmIsland.MonitorFromWindow(@main.handle, MONITOR_DEFAULTTONEAREST)
+      return if LibIytmIsland.GetMonitorInfoW(mon, pointerof(info)) == 0
+      work = info.work
+      pw = (w * d).round.to_i
+      ph = (h * d).round.to_i
+      x = work.left + (work.right - work.left - pw) // 2
+      y = work.top + (TOP * d).round.to_i
+      want = {x, y, pw, ph}
+      return if want == @placed
+      @placed = want
+      sx = (SIDE * d).round.to_i
+      above = (ABOVE * d).round.to_i
+      below = (BELOW * d).round.to_i
+      LibIytmIsland.SetWindowPos(@win.handle, topmost, x - sx, y - above, pw + 2 * sx, ph + above + below, SWP_NOACTIVATE)
+    {% else %}
+      screen = send(@main.handle, "screen")
+      screen = send(cls("NSScreen"), "mainScreen") if screen.address == 0
+      return if screen.address == 0
+      work = get_rect(screen, "visibleFrame")
+      d = @win.density
+      w = w.round
+      h = h.round
+      # AppKit counts from the bottom left; `rect` answers from the top left.
+      left = (work.origin.x + (work.size.w - w) / 2).round
+      top = get_rect(screen, "frame").size.h - work.origin.y - work.size.h + TOP
+      want = {(left * d).to_i, (top * d).round.to_i, (w * d).round.to_i, (h * d).round.to_i}
+      return if want == @placed
+      @placed = want
+      layer = send(send(@win.handle, "contentView"), "layer")
+      msg(Proc(Void*, Void*, Float64, Nil)).call(layer, sel("setCornerRadius:"), Math.min(h / 2, CORNER).to_f64)
+      msg(Proc(Void*, Void*, Float64, Float64, Float64, Float64, Bool, Nil)).call(@win.handle, sel("setFrame:display:"),
+        left.to_f64, work.origin.y + work.size.h - TOP - h, w.to_f64, h.to_f64, true)
+      send(@win.handle, "invalidateShadow")
+    {% end %}
     nil
   end
 
   # Brings iytm's window to the front, restored if it was minimized.
   pub def bring_main : Nil
-    h = @main.handle
-    LibIytmIsland.ShowWindow(h, SW_RESTORE) if LibIytmIsland.IsIconic(h) != 0
-    LibIytmIsland.SetForegroundWindow(h)
-    nil
+    {% if flag?(:win32) %}
+      h = @main.handle
+      LibIytmIsland.ShowWindow(h, SW_RESTORE) if LibIytmIsland.IsIconic(h) != 0
+      LibIytmIsland.SetForegroundWindow(h)
+      nil
+    {% else %}
+      h = @main.handle
+      send(h, "deminiaturize:", null) if msg(Proc(Void*, Void*, Bool)).call(h, sel("isMiniaturized"))
+      @main.show
+      nil
+    {% end %}
   end
 
   pub def close : Nil

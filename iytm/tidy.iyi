@@ -12,11 +12,18 @@ module iytm/tidy
 import std/gc::{GC}
 import std/time::{Time}
 
+{% if flag?(:win32) %}
 @[Link("kernel32")]
 lib ::LibIytmMemory
   fun GetCurrentProcess : Void*
   fun K32GetProcessMemoryInfo(process : Void*, counters : UInt64*, size : UInt32) : Int32
 end
+{% else %}
+lib ::LibIytmMemory
+  fun getpid : Int32
+  fun proc_pid_rusage(pid : Int32, flavor : Int32, buffer : UInt64*) : Int32
+end
+{% end %}
 
 # The threads the tasks beside the window and the engine share: they mostly
 # wait for the network. Each has its own part of the heap, and by default there
@@ -77,12 +84,20 @@ pub class Keeper
 
   # What Task Manager shows, and what of the heap is in use.
   def held : String
-    # PROCESS_MEMORY_COUNTERS_EX2, twelve words; the eleventh is the private
-    # working set, 0 on a Windows older than 10 22H2.
-    words = StaticArray(UInt64, 12).new(0_u64)
-    words[0] = 96_u64
-    LibIytmMemory.K32GetProcessMemoryInfo(LibIytmMemory.GetCurrentProcess, words.to_unsafe, 96_u32)
-    "#{mb(words[10])} MB held, #{mb(GC.stats.bytes_kept_by_last_sweep)} MB in use"
+    {% if flag?(:win32) %}
+      # PROCESS_MEMORY_COUNTERS_EX2, twelve words; the eleventh is the private
+      # working set, 0 on a Windows older than 10 22H2.
+      words = StaticArray(UInt64, 12).new(0_u64)
+      words[0] = 96_u64
+      LibIytmMemory.K32GetProcessMemoryInfo(LibIytmMemory.GetCurrentProcess, words.to_unsafe, 96_u32)
+      "#{mb(words[10])} MB held, #{mb(GC.stats.bytes_kept_by_last_sweep)} MB in use"
+    {% else %}
+      # rusage_info_v0: a 16-byte uuid and then words, of which the eighth
+      # is the footprint, what Activity Monitor shows.
+      words = StaticArray(UInt64, 16).new(0_u64)
+      LibIytmMemory.proc_pid_rusage(LibIytmMemory.getpid, 0, words.to_unsafe)
+      "#{mb(words[9])} MB held, #{mb(GC.stats.bytes_kept_by_last_sweep)} MB in use"
+    {% end %}
   end
 
   def mb(bytes : UInt64) : String

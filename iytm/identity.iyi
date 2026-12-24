@@ -19,11 +19,16 @@ import std/static_array
 import std/file::{File}
 import std/process::{Process}
 import github.com/tuntii/kilim
+{% if flag?(:win32) %}
 # Its LibIytmOle: ole32's GUID, CoInitializeEx and CoCreateInstance, once.
 import iytm/audio/wasapi
+{% else %}
+import github.com/tuntii/kilim/kilim/cocoa::{cls, sel, msg, send, nsstring, from_nsstring}
+{% end %}
 
 pub APP_ID = "iytm"
 
+{% if flag?(:win32) %}
 @[Link("shell32")]
 lib ::LibIytmShell
   fun SetCurrentProcessExplicitAppUserModelID(id : UInt16*) : Int32
@@ -261,3 +266,31 @@ pub def guid(text : String) : LibIytmOle::Guid
   g.d4 = d4
   g
 end
+{% else %}
+# macOS: the app's name, icon and id are its bundle's (dev/macos/Info.plist),
+# so there is nothing to take or to keep.
+
+# The country the Mac is set to, as two letters ("TR", "US"); TR when it
+# says none.
+pub def region : String
+  name = from_nsstring(send(send(cls("NSLocale"), "currentLocale"), "objectForKey:", nsstring("kCFLocaleCountryCodeKey")))
+  name.size == 2 && name.chars.all?(&.ascii_uppercase?) ? name : "TR"
+end
+
+pub def take_app_id : Nil
+  nil
+end
+
+pub def show_icon(win : Kilim::Window::Window) : Nil
+  nil
+end
+
+pub def keep_shortcut : String
+  "skipped"
+end
+
+# Whether the window is in the Dock.
+pub def minimized?(win : Kilim::Window::Window) : Bool
+  msg(Proc(Void*, Void*, Bool)).call(win.handle, sel("isMiniaturized"))
+end
+{% end %}

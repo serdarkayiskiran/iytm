@@ -35,7 +35,7 @@ import iytm/listening::{local_hour}
 import iytm/shelf::{ShelfView, Shelf, ShelfCard}
 import iytm/identity::{region}
 import iytm/version::{VERSION}
-import iytm/covers::{panel_url}
+import iytm/covers::{panel_url, cover_file}
 import iytm/smtc::{PLAYING, PAUSED, STOPPED}
 import iytm/stream::{unreachable?}
 import iytm/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
@@ -752,7 +752,7 @@ pub class App
 
   # A shortcut's row: its keys, then what it does.
   def key_row(k : Tuple(String, String)) : Widget
-    keys = Text.new(k[0], Ink::Fg, Kilim.fixed(CONTROL_W))
+    keys = Text.new({{ flag?(:darwin) }} ? k[0].gsub("Ctrl+", "⌘") : k[0], Ink::Fg, Kilim.fixed(CONTROL_W))
     keys.bold = true
     Kilim.row([keys, Text.new(@tr.t(k[1]), Ink::Muted, Kilim.fill)] of Widget, spacing: 16_f32)
   end
@@ -769,7 +769,7 @@ pub class App
   # A folder or a web page, opened by Windows.
   def open_path(where : String) : Nil
     target = where.starts_with?("http") ? where : windows_path(where)
-    child = Process.spawn("explorer", [target])
+    child = Process.spawn({{ flag?(:darwin) ? "open" : "explorer" }}, [target])
     say(@tr.t("info.cannot_open", target), Ink::Error) unless child.is_a?(ChildProcess)
     nil
   end
@@ -2764,11 +2764,20 @@ pub class App
       p.clear
       return
     end
-    p.show(t.id, t.title, t.artist, t.album, panel_url(t.thumb))
+    p.show(t.id, t.title, t.artist, t.album, panel_art(t.thumb))
     p.state = s.idle ? STOPPED : (s.paused ? PAUSED : PLAYING)
     length = s.duration || t.duration.to_f
     p.timeline(length, s.position || 0.0, !s.idle && !s.paused && !s.buffering)
     nil
+  end
+
+  # The cover as the panel takes it: an address on Windows, a file on macOS.
+  def panel_art(thumb : String) : String
+    {% if flag?(:darwin) %}
+      cover_file(thumb)
+    {% else %}
+      panel_url(thumb)
+    {% end %}
   end
 
   # A media key, from the keyboard or a headset; see iytm/media_keys.

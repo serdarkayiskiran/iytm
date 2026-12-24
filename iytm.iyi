@@ -23,7 +23,10 @@ import iytm/backup::{run_backups}
 import iytm/covers::{Fetched}
 import iytm/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
 import iytm/island::{IslandWindow}
-import iytm/media_keys::{decode, register, unregister}
+import iytm/media_keys::{MediaKey, decode, register, unregister}
+{% if flag?(:darwin) %}
+import iytm/identity::{minimized?}
+{% end %}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
 import iytm/tidy::{Keeper, small_heap}
@@ -126,16 +129,32 @@ def main : Int32
   island.art = covers
   island.view.on_act = ->(name : String, at : Float64) { app.island_act(name, at); nil }
   app.island = island
-  win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
-    # WM_SETTINGCHANGE: the system's dark mode may have changed.
-    app.system_theme_changed if msg == 0x001A_u32
-    # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
-    app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
-    app.panel_seek(wp.to_i32) if msg == SMTC_SEEK
-    k = msg == SMTC_MSG ? button_key(wp) : decode(msg, wp, lp)
-    app.media_key(k) unless k.none?
-    msg == SMTC_MSG || msg == SMTC_SEEK || !k.none?
-  end
+  {% if flag?(:win32) %}
+    win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
+      # WM_SETTINGCHANGE: the system's dark mode may have changed.
+      app.system_theme_changed if msg == 0x001A_u32
+      # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
+      app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
+      app.panel_seek(wp.to_i32) if msg == SMTC_SEEK
+      k = msg == SMTC_MSG ? button_key(wp) : decode(msg, wp, lp)
+      app.media_key(k) unless k.none?
+      msg == SMTC_MSG || msg == SMTC_SEEK || !k.none?
+    end
+  {% else %}
+    # Now Playing's buttons, the media keys among them, come here by themselves.
+    Iytm::Smtc::ACTS.key = ->(k : MediaKey) { app.media_key(k); nil }
+    Iytm::Smtc::ACTS.seek = ->(ms : Int32) { app.panel_seek(ms); nil }
+    # What Windows says in messages is asked for: the system's dark mode, and
+    # whether the window is in the Dock.
+    dark = win.system_dark?
+    win.every(500) do
+      now = win.system_dark?
+      app.system_theme_changed if now != dark
+      dark = now
+      app.hidden = minimized?(win)
+      nil
+    end
+  {% end %}
 
   # The engine has a thread of its own, not one of those the tasks below share:
   # the device needs feeding every 50 ms, whatever those are doing.

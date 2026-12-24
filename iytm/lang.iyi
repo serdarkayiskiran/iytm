@@ -504,6 +504,21 @@ TR = {
   "msg.backup_no_dialog" => "Windows'un dosya penceresi açılamadı: %1",
 }
 
+# What is said otherwise on macOS.
+{% if flag?(:darwin) %}
+MAC_EN = {
+  "theme.desc"           => "System follows macOS' light or dark mode",
+  "liked.empty"          => "Songs you like show up here. Like the playing song with ♥ or ⌘L.",
+  "msg.backup_no_dialog" => "macOS' file window could not be opened: %1",
+}
+
+MAC_TR = {
+  "theme.desc"           => "Sistem, macOS'un açık ya da koyu modunu izler",
+  "liked.empty"          => "Beğendiğin şarkılar burada görünür. Çalan şarkıyı ♥ ya da ⌘L ile beğen.",
+  "msg.backup_no_dialog" => "macOS'un dosya penceresi açılamadı: %1",
+}
+{% end %}
+
 pub class I18n
   getter lang : String
 
@@ -518,6 +533,10 @@ pub class I18n
 
   # The text for *key*: in this language, else in English, else the key.
   pub def t(key : String) : String
+    {% if flag?(:darwin) %}
+      mac = (@lang == "tr" ? MAC_TR : MAC_EN)[key]?
+      return mac if mac
+    {% end %}
     table = @lang == "tr" ? TR : EN
     table[key]? || EN[key]? || key
   end

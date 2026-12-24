@@ -7,3 +7,6 @@
 # Pixels jpeg_check writes beside its fixtures
 dev/fixtures/*.rgba
 !dev/fixtures/*.webm
+
+# dev/macos/bundle.sh builds here
+build/

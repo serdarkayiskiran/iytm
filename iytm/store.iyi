@@ -191,8 +191,12 @@ pub class Library
     if p = Program.env("IYTM_DATA")
       return p
     end
-    base = Program.env("APPDATA") || Program.env("HOME") || "."
-    "#{base}/iytm/library.json"
+    {% if flag?(:darwin) %}
+      "#{Program.env("HOME") || "."}/Library/Application Support/iytm/library.json"
+    {% else %}
+      base = Program.env("APPDATA") || Program.env("HOME") || "."
+      "#{base}/iytm/library.json"
+    {% end %}
   end
 
   # The library at *path*, or, that file damaged or gone, the copy of it from

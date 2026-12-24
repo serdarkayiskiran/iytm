@@ -16,6 +16,10 @@ import iytm/attempt::{attempt}
 lib ::LibIytmDisk
   fun FlushFileBuffers(handle : Void*) : Int32
 end
+{% else %}
+lib ::LibIytmDisk
+  fun fsync(fd : Int32) : Int32
+end
 {% end %}
 
 # nil when *work* went through, else why not.
@@ -60,6 +64,8 @@ def write(path : String, body : String, flush : Bool) : String?
     if flush && refused.nil?
       LibIytmDisk.FlushFileBuffers(Pointer(Void).new(io.fd.to_u64))
     end
+  {% else %}
+    LibIytmDisk.fsync(io.fd) if flush && refused.nil?
   {% end %}
   closing = io.close?
   refused = closing if refused.nil?
@@ -85,9 +91,13 @@ pub def leaf(path : String) : String
   path.gsub('\\', '/').split("/").last
 end
 
-# *path* as Windows writes it.
+# *path* as the system writes it: Windows with backslashes.
 pub def windows_path(path : String) : String
-  path.gsub("/", "\\")
+  {% if flag?(:win32) %}
+    path.gsub("/", "\\")
+  {% else %}
+    path
+  {% end %}
 end
 
 # *path*'s time set to now, when the system lets it.

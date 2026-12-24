@@ -13,11 +13,61 @@ import std/int
 import std/text
 import std/process::{Process, ProcessResult, ProcessError}
 import github.com/tuntii/kilim
+{% if flag?(:win32) %}
 import iytm/audio/wasapi
 import iytm/identity::{com, slot, release, null, guid, wide, narrow}
+{% else %}
+import github.com/tuntii/kilim/kilim/cocoa::{cls, sel, msg, send, send_bool, send_i64, nsstring, from_nsstring}
+{% end %}
 
 PICK = "--pick"
 
+# A dialog to show.
+pub struct Wanted
+  # To write a file, or to read one.
+  getter saving : Bool
+  getter title : String
+  # What the files are, and the name offered for a new one.
+  getter kind : String
+  getter name : String
+
+  def initialize(@saving : Bool, @title : String, @kind : String, @name : String = "")
+  end
+end
+
+# No dialog could be shown, and why.
+pub struct NoDialog
+  getter why : String
+
+  def initialize(@why : String)
+  end
+end
+
+# The window dialogs go over, as a number, which may cross threads.
+pub def owner(win : Kilim::Window::Window) : UInt64
+  win.handle.address
+end
+
+# The path chosen in dialog *w* over the window *owner*; nil when it was
+# closed without one. Waits as long as the dialog is open.
+pub def choose(w : Wanted, owner : UInt64) : String | NoDialog | Nil
+  got = Process.run(Process.executable || "", [PICK, w.saving ? "save" : "open", owner.to_s, w.title, w.kind, w.name], capture: true)
+  case got
+  in ProcessResult
+    said = got.stdout.chomp
+    return NoDialog.new(said.empty? ? "exit code #{got.exit_code}" : said) unless got.exit_code == 0
+    said.empty? ? nil : said
+  in ProcessError then NoDialog.new(got.message)
+  in Cancelled    then nil
+  end
+end
+
+# Whether this copy of the exe was started to show a dialog.
+pub def picking? : Bool
+  Program.args[0]? == PICK
+end
+
+{% if flag?(:win32) %}
 @[Link("ole32")]
 lib ::LibIytmPick
   # COMDLG_FILTERSPEC
@@ -57,32 +107,6 @@ CANCELLED   = -2147023673    # 0x800704C7
 PER_MONITOR = -4_i64
 SYNCHRONIZE = 0x00100000_u32
 
-# A dialog to show.
-pub struct Wanted
-  # To write a file, or to read one.
-  getter saving : Bool
-  getter title : String
-  # What the files are, and the name offered for a new one.
-  getter kind : String
-  getter name : String
-
-  def initialize(@saving : Bool, @title : String, @kind : String, @name : String = "")
-  end
-end
-
-# No dialog could be shown, and why.
-pub struct NoDialog
-  getter why : String
-
-  def initialize(@why : String)
-  end
-end
-
-# The window dialogs go over, as a number, which may cross threads.
-pub def owner(win : Kilim::Window::Window) : UInt64
-  win.handle.address
-end
-
 # Lets the window *owner* take the mouse and the keyboard again. The dialog
 # does this as it closes, but not when its process breaks down. Only for the
 # window's own thread: from another it would wait for that one, which may be
@@ -90,25 +114,6 @@ end
 pub def usable(owner : UInt64) : Nil
   LibIytmPickWin.EnableWindow(Pointer(Void).new(owner), 1)
   nil
-end
-
-# The path chosen in dialog *w* over the window *owner*; nil when it was
-# closed without one. Waits as long as the dialog is open.
-pub def choose(w : Wanted, owner : UInt64) : String | NoDialog | Nil
-  got = Process.run(Process.executable || "", [PICK, w.saving ? "save" : "open", owner.to_s, w.title, w.kind, w.name], capture: true)
-  case got
-  in ProcessResult
-    said = got.stdout.chomp
-    return NoDialog.new(said.empty? ? "exit code #{got.exit_code}" : said) unless got.exit_code == 0
-    said.empty? ? nil : said
-  in ProcessError then NoDialog.new(got.message)
-  in Cancelled    then nil
-  end
-end
-
-# Whether this copy of the exe was started to show a dialog.
-pub def picking? : Bool
-  Program.args[0]? == PICK
 end
 
 # Shows the dialog the arguments tell of, and prints the path chosen, or
@@ -193,3 +198,42 @@ def end_with(owner : Void*) : Nil
   end
   nil
 end
+{% else %}
+# macOS: NSSavePanel and NSOpenPanel, in a process of their own too, as they
+# want the main thread, which is the window's.
+# NSModalResponseOK
+CHOSEN = 1_i64
+
+# Nothing to do: the window is not turned off while a dialog is open.
+pub def usable(owner : UInt64) : Nil
+  nil
+end
+
+# Shows the dialog the arguments tell of, and prints the path chosen, or
+# nothing; what this answers is the exit code. When it is not 0, what is
+# printed is why there was no dialog.
+pub def pick : Int32
+  args = Program.args
+  return 2 if args.size < 6
+  saving = args[1] == "save"
+  pool = LibMac.objc_autoreleasePoolPush
+  app = send(cls("NSApplication"), "sharedApplication")
+  # NSApplicationActivationPolicyAccessory: no second icon in the Dock.
+  msg(Proc(Void*, Void*, Int64, Bool)).call(app, sel("setActivationPolicy:"), 1_i64)
+  panel = send(cls(saving ? "NSSavePanel" : "NSOpenPanel"), saving ? "savePanel" : "openPanel")
+  if panel.address == 0
+    puts "no file panel"
+    return 1
+  end
+  send(panel, "setMessage:", nsstring(args[3]))
+  send(panel, "setNameFieldStringValue:", nsstring(args[5])) if saving && !args[5].empty?
+  json = send(cls("UTType"), "typeWithFilenameExtension:", nsstring("json"))
+  send(panel, "setAllowedContentTypes:", send(cls("NSArray"), "arrayWithObject:", json)) unless json.address == 0
+  send_bool(app, "activateIgnoringOtherApps:", true)
+  if send_i64(panel, "runModal") == CHOSEN
+    puts from_nsstring(send(send(panel, "URL"), "path"))
+  end
+  LibMac.objc_autoreleasePoolPop(pool)
+  0
+end
+{% end %}

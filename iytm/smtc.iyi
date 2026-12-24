@@ -20,7 +20,34 @@ import std/static_array
 import std/time::{Time}
 import github.com/tuntii/kilim
 import iytm/media_keys::{MediaKey}
+{% if flag?(:darwin) %}
+import github.com/tuntii/kilim/kilim/cocoa::{cls, sel, msg, imp, send, send_f64, nsstring, null}
+{% end %}
 
+# WM_APP + 0x60: a button of the panel, in wp. kilim keeps WM_APP itself.
+pub SMTC_MSG = 0x8060_u32
+# WM_APP + 0x61: the panel's bar was dragged; the place asked for, in ms, in wp.
+pub SMTC_SEEK = 0x8061_u32
+
+# MediaPlaybackStatus.
+pub CLOSED  = 0
+pub STOPPED = 2
+pub PLAYING = 3
+pub PAUSED  = 4
+
+# The key a button of the panel stands for (SystemMediaTransportControlsButton).
+pub def button_key(wp : UInt64) : MediaKey
+  case wp
+  when 0_u64 then MediaKey::Play
+  when 1_u64 then MediaKey::Pause
+  when 2_u64 then MediaKey::Stop
+  when 6_u64 then MediaKey::Next
+  when 7_u64 then MediaKey::Previous
+  else            MediaKey::None
+  end
+end
+
+{% if flag?(:win32) %}
 @[Link("runtimeobject")]
 lib ::LibIytmRt
   struct Guid
@@ -65,29 +92,6 @@ end
 @[Link("kernel32")]
 lib ::LibIytmThread
   fun GetCurrentThreadId : UInt32
-end
-
-# WM_APP + 0x60: a button of the panel, in wp. kilim keeps WM_APP itself.
-pub SMTC_MSG = 0x8060_u32
-# WM_APP + 0x61: the panel's bar was dragged; the place asked for, in ms, in wp.
-pub SMTC_SEEK = 0x8061_u32
-
-# MediaPlaybackStatus.
-pub CLOSED  = 0
-pub STOPPED = 2
-pub PLAYING = 3
-pub PAUSED  = 4
-
-# The key a button of the panel stands for (SystemMediaTransportControlsButton).
-pub def button_key(wp : UInt64) : MediaKey
-  case wp
-  when 0_u64 then MediaKey::Play
-  when 1_u64 then MediaKey::Pause
-  when 2_u64 then MediaKey::Stop
-  when 6_u64 then MediaKey::Next
-  when 7_u64 then MediaKey::Previous
-  else            MediaKey::None
-  end
 end
 
 pub class Panel
@@ -365,3 +369,218 @@ def guid(text : String) : LibIytmRt::Guid
   g.d4 = d4
   g
 end
+{% else %}
+# macOS: Now Playing (Control Centre, the lock screen, the media keys and
+# headphones' buttons), through MPNowPlayingInfoCenter and
+# MPRemoteCommandCenter. The buttons come on the main thread, from inside
+# kilim's event loop, and go straight to `on_key` and `on_seek`.
+@[Link(framework: "MediaPlayer")]
+lib ::LibIytmNow
+  $title = MPMediaItemPropertyTitle : Void*
+  $artist = MPMediaItemPropertyArtist : Void*
+  $album = MPMediaItemPropertyAlbumTitle : Void*
+  $artwork = MPMediaItemPropertyArtwork : Void*
+  $length = MPMediaItemPropertyPlaybackDuration : Void*
+  $elapsed = MPNowPlayingInfoPropertyElapsedPlaybackTime : Void*
+  $rate = MPNowPlayingInfoPropertyPlaybackRate : Void*
+  $global_block = _NSConcreteGlobalBlock : Void*
+
+  # An Objective-C block that has captured one picture.
+  struct ArtBlock
+    isa : Void*
+    flags : Int32
+    reserved : Int32
+    invoke : Void*
+    about : UInt64*
+    image : Void*
+  end
+end
+
+# BLOCK_IS_GLOBAL: copying it hands back the same one.
+GLOBAL_BLOCK = 1 << 28
+
+# The buttons' names in MPRemoteCommandCenter and what each is.
+COMMANDS = [
+  {"playCommand", "iytmPlay:"},
+  {"pauseCommand", "iytmPause:"},
+  {"stopCommand", "iytmStop:"},
+  {"togglePlayPauseCommand", "iytmToggle:"},
+  {"nextTrackCommand", "iytmNext:"},
+  {"previousTrackCommand", "iytmPrevious:"},
+  {"changePlaybackPositionCommand", "iytmSeek:"},
+]
+
+# What the buttons do; one for the whole app, as the system's panel is.
+pub class Acts
+  property key : Proc(MediaKey, Nil)? = nil
+  property seek : Proc(Int32, Nil)? = nil
+end
+
+pub ACTS = Acts.new
+
+# 0 is MPRemoteCommandHandlerStatusSuccess.
+def pressed(k : MediaKey) : Int64
+  if f = ACTS.key
+    f.call(k)
+  end
+  0_i64
+end
+
+def sought(event : Void*) : Int64
+  ms = (send_f64(event, "positionTime") * 1000).clamp(0.0, 2.0e9).to_i32
+  if f = ACTS.seek
+    f.call(ms)
+  end
+  0_i64
+end
+
+pub class Panel
+  @shown_id = ""
+  @shown_art = ""
+  @state = -1
+  # The timeline last given: the song's length and where it was, and when.
+  @told_length = -1.0
+  @told_at = 0.0
+  @told_when = Time.monotonic
+  @told_playing = false
+
+  # Which thread the buttons come on is Windows' question.
+  getter ui_thread : UInt32 = 0_u32
+  getter button_thread : UInt32 = 0_u32
+
+  def initialize(@center : Void*, @info : Void*, @block : LibIytmNow::ArtBlock*, @about : UInt64*)
+    @images = [] of Void*
+  end
+
+  pub def self.open(win : Kilim::Window::Window) : Panel?
+    center = send(cls("MPNowPlayingInfoCenter"), "defaultCenter")
+    commands = send(cls("MPRemoteCommandCenter"), "sharedCommandCenter")
+    return nil if center.address == 0 || commands.address == 0
+    c = LibMac.objc_allocateClassPair(cls("NSObject"), "IytmRemote", 0_u64)
+    return nil if c.address == 0
+    LibMac.class_addMethod(c, sel("iytmPlay:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::Play) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmPause:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::Pause) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmStop:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::Stop) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmToggle:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::PlayPause) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmNext:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::Next) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmPrevious:"), imp(->(o : Void*, s : Void*, e : Void*) { pressed(MediaKey::Previous) }), "q@:@")
+    LibMac.class_addMethod(c, sel("iytmSeek:"), imp(->(o : Void*, s : Void*, e : Void*) { sought(e) }), "q@:@")
+    LibMac.objc_registerClassPair(c)
+    # Never released: the command centre does not hold its targets.
+    target = send(c, "new")
+    COMMANDS.each do |command, action|
+      msg(Proc(Void*, Void*, Void*, Void*, Void*)).call(send(commands, command), sel("addTarget:action:"), target, sel(action))
+    end
+    info = send(cls("NSMutableDictionary"), "new")
+    # The block's size, after a reserved word; it captures nothing to free.
+    about = Pointer(UInt64).malloc(2_u64)
+    about[1] = sizeof(LibIytmNow::ArtBlock).to_u64
+    Panel.new(center, info, Pointer(LibIytmNow::ArtBlock).malloc(1_u64), about)
+  end
+
+  # The song on the panel; *art* the file its cover is in, or "" while there
+  # is none. Changes nothing when the song is shown already.
+  def show(id : String, title : String, artist : String, album : String, art : String) : Nil
+    return if id == @shown_id && art == @shown_art
+    unless id == @shown_id
+      send(@info, "removeAllObjects")
+      @told_length = -1.0
+    end
+    @shown_id = id
+    @shown_art = art
+    put(LibIytmNow.title, nsstring(title))
+    put(LibIytmNow.artist, nsstring(artist))
+    put(LibIytmNow.album, nsstring(album))
+    put_art(art) unless art.empty?
+    tell
+    nil
+  end
+
+  # Nothing playing: the panel lets go of iytm.
+  def clear : Nil
+    unless @shown_id.empty? && @shown_art.empty?
+      @shown_id = ""
+      @shown_art = ""
+      @told_length = -1.0
+      send(@info, "removeAllObjects")
+      send(@center, "setNowPlayingInfo:", null)
+    end
+    self.state = CLOSED
+    nil
+  end
+
+  # PLAYING, PAUSED, STOPPED or CLOSED: the panel's play/pause button follows it.
+  def state=(s : Int32) : Int32
+    unless s == @state
+      @state = s
+      # MPNowPlayingPlaybackState: playing, paused, stopped.
+      n = s == PLAYING ? 1_u64 : (s == PAUSED ? 2_u64 : 3_u64)
+      msg(Proc(Void*, Void*, UInt64, Nil)).call(@center, sel("setPlaybackState:"), n)
+    end
+    s
+  end
+
+  # Where the song is, of how long, for the panel's bar. macOS moves the bar
+  # on by itself at the rate given, so it is told again only when the song or
+  # its state changes, or when it was moved.
+  def timeline(length : Float64, at : Float64, playing : Bool) : Nil
+    return if length <= 0
+    since = (Time.monotonic - @told_when).total_seconds
+    expected = @told_at + (@told_playing ? since : 0.0)
+    return if length == @told_length && playing == @told_playing && (at - expected).abs < 1.5
+    @told_length = length
+    @told_at = at
+    @told_when = Time.monotonic
+    @told_playing = playing
+    put(LibIytmNow.length, number(length))
+    put(LibIytmNow.elapsed, number(at.clamp(0.0, length)))
+    put(LibIytmNow.rate, number(playing ? 1.0 : 0.0))
+    tell
+    nil
+  end
+
+  def tell : Nil
+    # A copy, as the centre may read it on another thread.
+    copy = send(@info, "copy")
+    send(@center, "setNowPlayingInfo:", copy)
+    send(copy, "release")
+    nil
+  end
+
+  def put(key : Void*, value : Void*) : Nil
+    msg(Proc(Void*, Void*, Void*, Void*, Nil)).call(@info, sel("setObject:forKey:"), value, key)
+    nil
+  end
+
+  def number(v : Float64) : Void*
+    msg(Proc(Void*, Void*, Float64, Void*)).call(cls("NSNumber"), sel("numberWithDouble:"), v)
+  end
+
+  # MPMediaItemArtwork asks a block for the picture, on any thread and as
+  # late as it likes. So there is one block for as long as iytm runs, whose
+  # picture is the latest, and the one before it is kept with it.
+  def put_art(path : String) : Nil
+    image = send(send(cls("NSImage"), "alloc"), "initWithContentsOfFile:", nsstring(path))
+    return if image.address == 0
+    give = ->(block : Void*, w : Float64, h : Float64) { block.as(LibIytmNow::ArtBlock*).value.image }
+    b = LibIytmNow::ArtBlock.new
+    b.isa = pointerof(LibIytmNow.global_block).as(Void*)
+    b.flags = GLOBAL_BLOCK
+    b.invoke = pointerof(give).as(Void**).value
+    b.about = @about
+    b.image = image
+    @block.value = b
+    @images << image
+    send(@images.shift, "release") if @images.size > 2
+    size = msg(Proc(Void*, Void*, LibMac::CGPoint)).call(image, sel("size"))
+    art = msg(Proc(Void*, Void*, Float64, Float64, Void*, Void*)).call(send(cls("MPMediaItemArtwork"), "alloc"),
+      sel("initWithBoundsSize:requestHandler:"), size.x, size.y, @block.as(Void*))
+    return if art.address == 0
+    put(LibIytmNow.artwork, art)
+    send(art, "release")
+    nil
+  end
+
+  @images : Array(Void*)
+end
+{% end %}

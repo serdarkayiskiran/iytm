@@ -27,6 +27,19 @@ exe under `%TEMP%`, where `iyi run` builds, writes none.
 | `IYTM_FPS=1` | Prints each second how many frames were drawn and how long they took |
 | `IYTM_MEM=1` | Prints every five seconds how much memory is held and how much of the heap is in use |
 
+### macOS
+
+On an Apple silicon Mac with iyi 0.22.0 and Xcode's command line tools:
+
+```sh
+dev/macos/bundle.sh
+```
+
+makes `build/iytm.app`, signed ad hoc, for macOS 13 or later. The library is in
+`~/Library/Application Support/iytm`, covers in `~/Library/Caches/iytm`. Each file that talks to
+Windows has its macOS half beside it: CoreAudio for WASAPI, Now Playing for the media card and the
+media keys, NSSavePanel and NSOpenPanel for the file dialogs, an NSPanel for the island.
+
 ## How it works
 
 ### Threads

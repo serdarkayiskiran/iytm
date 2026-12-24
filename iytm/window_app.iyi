@@ -32,6 +32,6 @@ pub def console? : Bool
   {% if flag?(:win32) %}
     LibIytmWindowApp.GetConsoleWindow.address != 0
   {% else %}
-    true
+    false
   {% end %}
 end

@@ -12,13 +12,15 @@
 #
 # An Output belongs to the thread that opened it.
 
-@[Unsafe("binds ole32 and the WASAPI COM interfaces to play PCM")]
+@[Unsafe("binds ole32 and the WASAPI COM interfaces, or CoreAudio on macOS, to play PCM")]
 module iytm/audio/wasapi
 
+import std/atomic
 import std/int
 import std/static_array
 import std/text
 
+{% if flag?(:win32) %}
 @[Link("ole32")]
 lib ::LibIytmOle
   struct Guid
@@ -310,3 +312,308 @@ pub class Output
   # Frames written but not played yet, as far as is known.
   @queued : Int32
 end
+{% else %}
+# macOS: the same Output over CoreAudio's default output unit. The unit
+# converts to the device's rate and follows the device macOS plays to by
+# itself, so `default?` has nothing to move for.
+#
+# CoreAudio asks for sound on a thread of its own, one iyi does not know. So
+# what it calls (`render`) only copies out of a ring of plain memory and moves
+# a counter: nothing is allocated, and nothing in it can panic. The ring is
+# WASAPI's buffer to the engine: 200 ms, filled just ahead of the device.
+@[Link(framework: "AudioToolbox")]
+@[Link(framework: "CoreAudio")]
+lib ::LibIytmAudio
+  struct Component
+    kind : UInt32
+    subtype : UInt32
+    maker : UInt32
+    flags : UInt32
+    mask : UInt32
+  end
+
+  # AudioStreamBasicDescription
+  struct Format
+    rate : Float64
+    id : UInt32
+    flags : UInt32
+    bytes_per_packet : UInt32
+    frames_per_packet : UInt32
+    bytes_per_frame : UInt32
+    channels : UInt32
+    bits : UInt32
+    reserved : UInt32
+  end
+
+  # AURenderCallbackStruct
+  struct Callback
+    fn : Void*
+    ref : Void*
+  end
+
+  struct Address
+    selector : UInt32
+    scope : UInt32
+    element : UInt32
+  end
+
+  fun AudioComponentFindNext(after : Void*, wanted : Component*) : Void*
+  fun AudioComponentInstanceNew(component : Void*, unit : Void**) : Int32
+  fun AudioComponentInstanceDispose(unit : Void*) : Int32
+  fun AudioUnitSetProperty(unit : Void*, id : UInt32, scope : UInt32, element : UInt32, data : Void*, size : UInt32) : Int32
+  fun AudioUnitInitialize(unit : Void*) : Int32
+  fun AudioUnitUninitialize(unit : Void*) : Int32
+  fun AudioOutputUnitStart(unit : Void*) : Int32
+  fun AudioOutputUnitStop(unit : Void*) : Int32
+  fun bzero(block : Void*, bytes : UInt64) : Void
+  fun memcpy(to : Void*, from : Void*, bytes : UInt64) : Void*
+  fun AudioObjectGetPropertyData(object : UInt32, address : Address*, qualifier_size : UInt32, qualifier : Void*, size : UInt32*, data : Void*) : Int32
+end
+
+# Four-letter codes, as CoreAudio names things.
+TYPE_OUTPUT     = 0x61756f75_u32 # "auou"
+SUBTYPE_DEFAULT = 0x64656620_u32 # "def "
+MAKER_APPLE     = 0x6170706c_u32 # "appl"
+FORMAT_PCM      = 0x6c70636d_u32 # "lpcm"
+DEFAULT_OUTPUT  = 0x644f7574_u32 # "dOut"
+SCOPE_GLOBAL    = 0x676c6f62_u32 # "glob"
+SYSTEM_OBJECT   = 1_u32
+# kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+PACKED_FLOAT = 9_u32
+# kAudioUnitProperty_StreamFormat, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input
+PROP_FORMAT   =  8_u32
+PROP_CALLBACK = 23_u32
+SCOPE_INPUT   =  1_u32
+BUFFER_MS     =    200
+
+# The ring's memory: these words, then the samples.
+# 0 frames played, 1 frames written (both only ever go up), 2 frames it
+# holds, 3 bytes in a frame.
+PLAYED  = 0
+WRITTEN = 1
+HOLDS   = 2
+FRAME   = 3
+WORDS   = 8
+
+# *bytes* further on, with no check that could panic.
+def ahead(at : UInt8*, bytes : UInt64) : Void*
+  Pointer(Void).new(at.address &+ bytes)
+end
+
+# AURenderCallback: *frames* out of the ring, and silence where it has none.
+# No `copy_from`: it asks iyi's scheduler now and then whether to stop.
+def render(ref : Void*, frames : UInt32, list : Void*) : Int32
+  words = ref.as(UInt64*)
+  ring = (words + WORDS).as(UInt8*)
+  # AudioBufferList: a count, then the first buffer's channels, bytes, data.
+  bytes = list.as(UInt32*)[3].to_u64
+  dst = list.as(UInt8**)[2]
+  holds = words[HOLDS]
+  frame = words[FRAME]
+  at = words[PLAYED]
+  there = words[WRITTEN] &- at
+  Atomic.fence_acquire
+  want = bytes.unsafe_div(frame)
+  want = frames.to_u64 if frames.to_u64 < want
+  n = there < want ? there : want
+  from = at.unsafe_mod(holds)
+  first = holds &- from
+  first = n if first > n
+  LibIytmAudio.memcpy(dst.as(Void*), ahead(ring, from &* frame), first &* frame)
+  LibIytmAudio.memcpy(ahead(dst, first &* frame), ring.as(Void*), (n &- first) &* frame)
+  done = n &* frame
+  LibIytmAudio.bzero(ahead(dst, done), bytes &- done)
+  Atomic.fence_release
+  words[PLAYED] = at &+ n
+  0
+end
+
+def null : Void*
+  Pointer(Void).new(0_u64)
+end
+
+def refused(what : String, status : Int32) : String
+  "#{what} failed: #{status}"
+end
+
+# The device macOS plays to now; 0 when there is none.
+def default_device : UInt32
+  at = LibIytmAudio::Address.new
+  at.selector = DEFAULT_OUTPUT
+  at.scope = SCOPE_GLOBAL
+  at.element = 0_u32
+  id = 0_u32
+  size = 4_u32
+  status = LibIytmAudio.AudioObjectGetPropertyData(SYSTEM_OBJECT, pointerof(at), 0_u32, null, pointerof(size), pointerof(id).as(Void*))
+  status == 0 ? id : 0_u32
+end
+
+pub class Output
+  getter rate : Int32
+  getter channels : Int32
+  # Frames the ring holds.
+  getter buffer_frames : Int32
+
+  def initialize(@unit : Void*, @words : UInt64*, @rate : Int32, @channels : Int32, @buffer_frames : Int32)
+    @started = false
+    @gone = false
+  end
+
+  # The default output, set up for float frames at *rate* with *channels*.
+  # Answers why when there is no device or it refuses.
+  pub def self.open(rate : Int32 = 48000, channels : Int32 = 2) : Output | String
+    return "#{channels} channels are not played" unless channels == 1 || channels == 2
+    return "no output device" if default_device == 0
+    wanted = LibIytmAudio::Component.new
+    wanted.kind = TYPE_OUTPUT
+    wanted.subtype = SUBTYPE_DEFAULT
+    wanted.maker = MAKER_APPLE
+    component = LibIytmAudio.AudioComponentFindNext(null, pointerof(wanted))
+    return "no output unit" if component.address == 0
+    unit = null
+    status = LibIytmAudio.AudioComponentInstanceNew(component, pointerof(unit))
+    return refused("AudioComponentInstanceNew", status) if status != 0
+
+    frame = channels * 4
+    holds = rate * BUFFER_MS // 1000
+    words = Pointer(UInt64).malloc((WORDS + (holds * frame + 7) // 8).to_u64)
+    words[HOLDS] = holds.to_u64
+    words[FRAME] = frame.to_u64
+
+    fmt = LibIytmAudio::Format.new
+    fmt.rate = rate.to_f64
+    fmt.id = FORMAT_PCM
+    fmt.flags = PACKED_FLOAT
+    fmt.bytes_per_packet = frame.to_u32
+    fmt.frames_per_packet = 1_u32
+    fmt.bytes_per_frame = frame.to_u32
+    fmt.channels = channels.to_u32
+    fmt.bits = 32_u32
+    status = LibIytmAudio.AudioUnitSetProperty(unit, PROP_FORMAT, SCOPE_INPUT, 0_u32, pointerof(fmt).as(Void*), sizeof(LibIytmAudio::Format).to_u32)
+    what = "the stream format"
+    if status == 0
+      asked = ->(ref : Void*, flags : UInt32*, time : Void*, bus : UInt32, frames : UInt32, list : Void*) { render(ref, frames, list) }
+      call = LibIytmAudio::Callback.new
+      # A Proc is {function, closure}; this one captures nothing.
+      call.fn = pointerof(asked).as(Void**).value
+      call.ref = words.as(Void*)
+      status = LibIytmAudio.AudioUnitSetProperty(unit, PROP_CALLBACK, SCOPE_INPUT, 0_u32, pointerof(call).as(Void*), sizeof(LibIytmAudio::Callback).to_u32)
+      what = "the render callback"
+    end
+    if status == 0
+      status = LibIytmAudio.AudioUnitInitialize(unit)
+      what = "AudioUnitInitialize"
+    end
+    if status != 0
+      LibIytmAudio.AudioComponentInstanceDispose(unit)
+      return refused(what, status)
+    end
+    Output.new(unit, words, rate, channels, holds)
+  end
+
+  # The unit moves to another device by itself. That there is none at all
+  # any more is noticed here, and said by `free_frames`.
+  pub def default? : Bool
+    @gone = default_device == 0
+    true
+  end
+
+  # Frames that fit now; -1 when there is no device any more.
+  pub def free_frames : Int32
+    return -1 if @gone || @unit.address == 0
+    @buffer_frames - queued_frames
+  end
+
+  # Frames written but not played yet.
+  pub def queued_frames : Int32
+    played = @words[PLAYED]
+    Atomic.fence_acquire
+    (@words[WRITTEN] - played).to_i32
+  end
+
+  # Copies *frames* interleaved frames from samples[offset..]; *frames* must not be
+  # more than `free_frames`. Starts the unit on the first write. false when the
+  # device takes none, or does not start: then nothing of them is queued.
+  pub def write(samples : Array(Float32), offset : Int32, frames : Int32) : Bool
+    return true if frames <= 0
+    return false if frames > free_frames || offset + frames * @channels > samples.size
+    at = @words[WRITTEN]
+    from = (at % @words[HOLDS]).to_i32
+    first = frames < @buffer_frames - from ? frames : @buffer_frames - from
+    # `copy_from` counts bytes, whatever the pointer is to.
+    frame = @channels * 4
+    ring = (@words + WORDS).as(UInt8*)
+    src = (samples.to_unsafe + offset).as(UInt8*)
+    (ring + from * frame).copy_from(src, first * frame)
+    ring.copy_from(src + first * frame, (frames - first) * frame) if frames > first
+    Atomic.fence_release
+    @words[WRITTEN] = at + frames.to_u64
+    return true if @started || start
+    reset
+    false
+  end
+
+  # false when the device refuses.
+  pub def start : Bool
+    return false if @unit.address == 0
+    @started = LibIytmAudio.AudioOutputUnitStart(@unit) == 0
+  end
+
+  # Returns once `render` is not running any more, and it does not run again
+  # before `start`.
+  pub def stop : Nil
+    LibIytmAudio.AudioOutputUnitStop(@unit) if @started && @unit.address != 0
+    @started = false
+    nil
+  end
+
+  # Drops what was written and not yet played (for a seek or a skip).
+  pub def reset : Nil
+    stop
+    @words[PLAYED] = @words[WRITTEN]
+    nil
+  end
+
+  pub def close : Nil
+    return if @unit.address == 0
+    stop
+    LibIytmAudio.AudioUnitUninitialize(@unit)
+    LibIytmAudio.AudioComponentInstanceDispose(@unit)
+    @unit = null
+    nil
+  end
+
+  # Writes all of *samples* (interleaved), waiting for room as the device plays.
+  # false when the device went away.
+  pub def play(samples : Array(Float32)) : Bool
+    total = samples.size // @channels
+    done = 0
+    while done < total
+      free = free_frames
+      return false if free < 0
+      n = free < total - done ? free : total - done
+      if n > 0
+        return false unless write(samples, done * @channels, n)
+        done += n
+      else
+        sleep 10
+      end
+    end
+    true
+  end
+
+  # Waits until everything written has been played, or the device is gone.
+  pub def drain : Nil
+    while free_frames >= 0 && queued_frames > 0
+      sleep 10
+    end
+    nil
+  end
+
+  @unit : Void*
+  # Kept here, as CoreAudio's copy of the pointer is invisible to the collector.
+  @words : UInt64*
+  @started : Bool
+  @gone : Bool
+end
+{% end %}

@@ -298,13 +298,24 @@ def none(dir : String) : String?
   nil
 end
 
+# A place that cannot be there, and one the system lets nobody write in: a
+# missing drive and a bad name on Windows; a folder in a device and the
+# sealed system volume on macOS.
+{% if flag?(:win32) %}
+NOWHERE = "Q:/none/b.json"
+CLOSED = "no*pe.json"
+{% else %}
+NOWHERE = "/dev/null/none/b.json"
+CLOSED = "/System/iytm.json"
+{% end %}
+
 def refused(dir : String) : String?
   Dir.mkdir_p("#{dir}/in the way.json/x")
-  ["#{dir}/in the way.json", "#{dir}/a file/b.json", "Q:/none/b.json", "#{dir}/no*pe.json"].each do |at|
+  ["#{dir}/in the way.json", "#{dir}/a file/b.json", NOWHERE, CLOSED.starts_with?("/") ? CLOSED : "#{dir}/#{CLOSED}"].each do |at|
     w = Iytm::Backup.write(at, "{}")
     return "a backup to #{at}: #{w.problem.inspect}" unless w.problem == "backup_unsaved\t#{at}" && w.saving
   end
-  ["#{dir}/in the way.json", "#{dir}/none.json", "Q:/none/b.json"].each do |at|
+  ["#{dir}/in the way.json", "#{dir}/none.json", NOWHERE].each do |at|
     r = Iytm::Backup.read(at)
     return "a backup from #{at}: #{r.problem.inspect}" unless r.problem == "backup_unread\t#{File.basename(at)}" && r.text.empty?
   end

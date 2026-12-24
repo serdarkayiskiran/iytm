@@ -64,7 +64,7 @@ end
 # open, but takes a breakdown for the song's and goes on to the next.
 def refused : Int32
   got = Output.open(48000, 99)
-  unless got.is_a?(String) && got.includes?(" failed: 0x8")
+  unless got.is_a?(String) && got.includes?({{ flag?(:win32) ? " failed: 0x8" : "not played" }})
     puts "device check FAIL: 99 channels: #{got.is_a?(String) ? got.inspect : "opened"}"
     return 1
   end

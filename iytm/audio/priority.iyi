@@ -5,6 +5,7 @@
 @[Unsafe("binds avrt to set the calling thread's priority")]
 module iytm/audio/priority
 
+{% if flag?(:win32) %}
 @[Link("avrt")]
 lib ::LibIytmAvrt
   fun AvSetMmThreadCharacteristicsW(task : UInt16*, index : UInt32*) : Void*
@@ -19,3 +20,16 @@ pub def sound_first : Nil
   LibIytmAvrt.AvSetMmThreadCharacteristicsW(pointerof(task).as(UInt16*), pointerof(index))
   nil
 end
+{% else %}
+lib ::LibIytmQos
+  fun pthread_set_qos_class_self_np(qos : UInt32, relative : Int32) : Int32
+end
+
+# macOS: the class of work a user notices at once when it is late.
+QOS_USER_INTERACTIVE = 0x21_u32
+
+pub def sound_first : Nil
+  LibIytmQos.pthread_set_qos_class_self_np(QOS_USER_INTERACTIVE, 0)
+  nil
+end
+{% end %}
